@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Feed Cleaner (Age, Watched, Auto-Dubbed)
 // @namespace    https://github.com/coblah/yt-feed-cleaner
-// @version      1.3.0
+// @version      1.3.1
 // @description  Hides old videos, videos watched above a percentage threshold, and auto-dubbed videos on YouTube (skips channel, history and playlist pages)
 // @homepageURL  https://github.com/coblah/yt-feed-cleaner
 // @supportURL   https://github.com/coblah/yt-feed-cleaner/issues
@@ -67,7 +67,8 @@
     '#channel-name',
   ].join(',');
 
-  const AGE_REGEX = /^(?:(?:streamed|premiered)\s+)?(\d+)\s+(years?|months?)\s+ago$/i;
+  // Matches "2 years ago", "Streamed 3 years ago", "7 yr ago", "7y ago", "5 mo ago", "11 months ago".
+  const AGE_REGEX = /(?:^|\s)(\d+)\s*(years?|yrs?|y|months?|mos?)\s+ago$/i;
   const DUB_TEXT_REGEX = /^(?:auto[- ]?dubbed|ai[- ]dubbed|dubbed)$/i;
   const DUB_LABEL_REGEX = /\b(?:auto[- ]?dubbed|ai[- ]dubbed)\b/i;
   const DUB_DATA_REGEX = /"isDubbed"\s*:\s*true|"dubbed"\s*:\s*true|AUTO_DUB|DUBBED_AUDIO/i;
@@ -285,19 +286,30 @@
   }
 
   // Short pieces of metadata text (views, date, badges), excluding title/description.
+  // YouTube sometimes splits one item over several nodes ("7" + "yr ago"), so the
+  // text of the parent and grandparent elements is checked as well.
   function getMetaTexts(card) {
-    const out = [];
+    const out = new Set();
+    const addText = (raw) => {
+      const text = (raw || '').replace(/\s+/g, ' ').trim();
+      if (!text || text.length > 60) return;
+      for (const part of text.split(/\s*[•·]\s*/)) {
+        if (part) out.add(part);
+      }
+    };
+    const usable = (el) =>
+      el && card.contains(el) && !el.closest(IGNORED_TEXT_SELECTORS) && !el.querySelector(IGNORED_TEXT_SELECTORS);
+
     const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      const text = n.nodeValue.trim();
-      if (!text || text.length > 60) continue;
+      if (!n.nodeValue.trim()) continue;
       const el = n.parentElement;
-      if (!el || el.closest(IGNORED_TEXT_SELECTORS)) continue;
-      for (const part of text.split(/\s*[•·]\s*/)) {
-        if (part) out.push(part);
-      }
+      if (!usable(el)) continue;
+      addText(n.nodeValue);
+      addText(el.textContent);
+      if (usable(el.parentElement)) addText(el.parentElement.textContent);
     }
-    return out;
+    return [...out];
   }
 
   function isTooOld(texts) {
@@ -305,7 +317,7 @@
       const m = t.match(AGE_REGEX);
       if (!m) continue;
       const n = parseInt(m[1], 10);
-      const months = /^year/i.test(m[2]) ? n * 12 : n;
+      const months = /^y/i.test(m[2]) ? n * 12 : n;
       if (months >= settings.minAgeMonths) return true;
     }
     return false;
