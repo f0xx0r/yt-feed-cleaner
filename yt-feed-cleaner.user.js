@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         YouTube Feed Cleaner (Age, Watched, Auto-Dubbed)
 // @namespace    https://github.com/coblah/yt-feed-cleaner
-// @version      1.5.0
-// @description  Hides old videos, videos watched above a percentage threshold, and auto-dubbed videos on YouTube (skips channel, history and playlist pages). Adds one-click "Not interested" and "Don't recommend channel" buttons to cards.
+// @version      1.6.0
+// @description  Hides old videos, videos watched above a percentage threshold, auto-dubbed videos, playlists and podcasts on YouTube (skips channel, history and playlist pages). Adds one-click "Not interested" and "Don't recommend channel" buttons to cards.
 // @homepageURL  https://github.com/f0xx0r/yt-feed-cleaner
 // @supportURL   https://github.com/f0xx0r/yt-feed-cleaner/issues
 // @downloadURL  https://raw.githubusercontent.com/f0xx0r/yt-feed-cleaner/main/yt-feed-cleaner.user.js
@@ -30,6 +30,8 @@
     watchedThresholdPercent: 75,
     watchedMaxAgeDays: 60,
     hideDubbed: true,
+    hidePlaylists: true, // playlist and mix cards
+    hidePodcasts: true, // podcast cards and "Podcasts" shelves
     showActionButtons: true, // "Not interested" / "Don't recommend channel" buttons on cards
     debugMode: false, // dim + outline cards instead of hiding them, and log why
   };
@@ -55,6 +57,30 @@
     'yt-lockup-view-model',
     'ytm-shorts-lockup-view-model',
     'ytm-shorts-lockup-view-model-v2',
+    // Older playlist / mix renderers
+    'ytd-playlist-renderer',
+    'ytd-radio-renderer',
+    'ytd-compact-playlist-renderer',
+    'ytd-compact-radio-renderer',
+    'ytd-grid-playlist-renderer',
+    'ytd-grid-radio-renderer',
+  ].join(',');
+
+  const COLLECTION_TAGS = new Set([
+    'YTD-PLAYLIST-RENDERER',
+    'YTD-RADIO-RENDERER',
+    'YTD-COMPACT-PLAYLIST-RENDERER',
+    'YTD-COMPACT-RADIO-RENDERER',
+    'YTD-GRID-PLAYLIST-RENDERER',
+    'YTD-GRID-RADIO-RENDERER',
+  ]);
+
+  // Shelves (rows of cards with a heading) that can be hidden as a whole.
+  const SHELF_SELECTORS = [
+    'ytd-rich-section-renderer',
+    'ytd-rich-shelf-renderer',
+    'ytd-shelf-renderer',
+    'ytd-horizontal-card-list-renderer',
   ].join(',');
 
   // Text in these parts of a card is never used for age/dub detection.
@@ -270,20 +296,63 @@
   // Card inspection
   // ---------------------------------------------------------------------------
 
-  function extractVideoId(card) {
-    const link = card.querySelector('a[href*="/watch?v="], a[href*="/shorts/"]');
-    if (!link) return null;
-    try {
-      const url = new URL(link.href, location.origin);
-      if (url.pathname.startsWith('/shorts/')) {
-        return url.pathname.split('/shorts/')[1]?.split('/')[0] || null;
+  // Identifies what a card is: a single video, or a collection (playlist,
+  // mix or podcast). `key` tracks which item a recycled card element shows.
+  function getCardInfo(card) {
+    const info = { key: null, videoId: null, listId: null, isCollection: COLLECTION_TAGS.has(card.tagName) };
+    const link = card.querySelector('a[href*="/watch?v="], a[href*="/shorts/"], a[href*="/playlist?list="]');
+    if (link) {
+      try {
+        const url = new URL(link.href, location.origin);
+        if (url.pathname.startsWith('/shorts/')) {
+          info.videoId = url.pathname.split('/shorts/')[1]?.split('/')[0] || null;
+        } else {
+          info.listId = url.searchParams.get('list');
+          info.videoId = url.searchParams.get('v');
+        }
+      } catch {
+        /* ignore */
       }
-      // Playlists and mixes link to their first video; don't judge them by it.
-      if (url.searchParams.has('list')) return null;
-      return url.searchParams.get('v');
-    } catch {
-      return null;
     }
+    if (info.listId) info.isCollection = true;
+    if (!info.isCollection && /^LOCKUP_CONTENT_TYPE_(?:PLAYLIST|PODCAST|ALBUM)$/.test(getLockupContentType(card) || '')) {
+      info.isCollection = true;
+    }
+    if (info.isCollection) {
+      info.key = 'list:' + (info.listId || info.videoId || '');
+      if (info.key === 'list:') info.key = null;
+    } else {
+      info.key = info.videoId;
+    }
+    return info;
+  }
+
+  // New-style cards record what they are (video, playlist, podcast...) in their data.
+  function getLockupContentType(card) {
+    const candidates = [card, card.querySelector('yt-lockup-view-model')];
+    for (const el of candidates) {
+      if (!el) continue;
+      const data = getPolymerData(el);
+      const type = data?.contentType || data?.content?.lockupViewModel?.contentType;
+      if (typeof type === 'string') return type;
+    }
+    return null;
+  }
+
+  const PODCAST_TEXT_REGEX = /^(?:view full podcast|podcast|\d[\d,.]*\s*[km]?\s+episodes?)$/i;
+  const PLAYLIST_TEXT_REGEX = /^(?:view full (?:playlist|course)|mix|playlist|\d[\d,.]*\s*[km]?\s+(?:videos?|lessons?))$/i;
+
+  function isPodcastCard(card, texts) {
+    if (getLockupContentType(card) === 'LOCKUP_CONTENT_TYPE_PODCAST') return true;
+    return texts.some((t) => PODCAST_TEXT_REGEX.test(t));
+  }
+
+  function getCollectionHideReason(card) {
+    const texts = getMetaTexts(card);
+    if (isPodcastCard(card, texts)) {
+      return settings.hidePodcasts || settings.hidePlaylists ? 'podcast' : null;
+    }
+    return settings.hidePlaylists ? 'playlist' : null;
   }
 
   // Short pieces of metadata text (views, date, badges), excluding title/description.
@@ -417,6 +486,9 @@
     if (settings.hideOld && isTooOld(texts)) return 'age';
     if (settings.hideWatched && isRecentlyWatched(card, videoId)) return 'watched';
     if (settings.hideDubbed && isAutoDubbed(card, videoId, texts)) return 'dubbed';
+    // Podcast/playlist cards whose link doesn't reveal it, recognised by their labels.
+    if (settings.hidePodcasts && texts.some((t) => PODCAST_TEXT_REGEX.test(t))) return 'podcast';
+    if (settings.hidePlaylists && texts.some((t) => PLAYLIST_TEXT_REGEX.test(t))) return 'playlist';
     return null;
   }
 
@@ -757,18 +829,42 @@
       return;
     }
 
-    const videoId = extractVideoId(card);
+    const info = getCardInfo(card);
 
     if (card.dataset.ytCleanerHidden) {
-      // YouTube reuses card elements; only keep it hidden if it's the same video.
-      if (videoId && videoId === card.dataset.ytCleanerVid) return;
+      // YouTube reuses card elements; only keep it hidden if it's the same item.
+      if (info.key && info.key === card.dataset.ytCleanerVid) return;
       unhideCard(card);
     }
-    if (!videoId) return;
+    if (!info.key) return;
 
-    const reason = getHideReason(card, videoId);
-    if (reason) hideCard(card, reason, videoId);
-    else ensureActionButtons(card);
+    const reason = info.isCollection
+      ? getCollectionHideReason(card)
+      : getHideReason(card, info.videoId);
+    if (reason) hideCard(card, reason, info.key);
+    else if (!info.isCollection) ensureActionButtons(card);
+  }
+
+  // Hides whole shelves whose heading mentions podcasts.
+  function evaluateShelves() {
+    if (isSkippedPage()) return;
+    for (const shelf of document.querySelectorAll(SHELF_SELECTORS)) {
+      if (shelf.parentElement?.closest(SHELF_SELECTORS)) continue; // outermost only
+      const heading = [...shelf.querySelectorAll('#title, #title-text, h2, [class*="shelf-header"] [class*="title"]')]
+        .find((el) => !el.closest(CARD_SELECTORS));
+      const title = (heading?.textContent || '').replace(/\s+/g, ' ').trim();
+      const key = 'shelf:' + title;
+      const hide = settings.hidePodcasts && /\bpodcasts?\b/i.test(title);
+
+      if (hide) {
+        if (shelf.dataset.ytCleanerVid !== key) {
+          unhideCard(shelf);
+          hideCard(shelf, 'podcast shelf', key);
+        }
+      } else if (shelf.dataset.ytCleanerHidden) {
+        unhideCard(shelf);
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -819,6 +915,7 @@
     const cards = [...pending];
     pending.clear();
     for (const card of cards) evaluateCard(card);
+    evaluateShelves();
   }
 
   const observer = new MutationObserver((mutations) => {
@@ -881,6 +978,8 @@
     add(`Hide old videos: ${onOff(settings.hideOld)} (≥ ${settings.minAgeMonths} months)`, () => toggle('hideOld'));
     add(`Hide watched: ${onOff(settings.hideWatched)} (≥ ${settings.watchedThresholdPercent}%)`, () => toggle('hideWatched'));
     add(`Hide auto-dubbed: ${onOff(settings.hideDubbed)}`, () => toggle('hideDubbed'));
+    add(`Hide playlists & mixes: ${onOff(settings.hidePlaylists)}`, () => toggle('hidePlaylists'));
+    add(`Hide podcasts: ${onOff(settings.hidePodcasts)}`, () => toggle('hidePodcasts'));
     add(`Card buttons (not interested / channel): ${onOff(settings.showActionButtons)}`, () =>
       toggle('showActionButtons')
     );
