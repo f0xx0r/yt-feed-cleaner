@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Feed Cleaner (Age, Watched, Auto-Dubbed)
 // @namespace    https://github.com/coblah/yt-feed-cleaner
-// @version      1.6.0
+// @version      1.7.0
 // @description  Hides old videos, videos watched above a percentage threshold, auto-dubbed videos, playlists and podcasts on YouTube (skips channel, history and playlist pages). Adds one-click "Not interested" and "Don't recommend channel" buttons to cards.
 // @homepageURL  https://github.com/f0xx0r/yt-feed-cleaner
 // @supportURL   https://github.com/f0xx0r/yt-feed-cleaner/issues
@@ -33,6 +33,8 @@
     hidePlaylists: true, // playlist and mix cards
     hidePodcasts: true, // podcast cards and "Podcasts" shelves
     showActionButtons: true, // "Not interested" / "Don't recommend channel" buttons on cards
+    cardsPerRow: 4, // home/subscriptions grid; 0 = leave it to YouTube
+    keepFeedLoading: true, // nudge a stalled feed and show a bar when YouTube's feed ends
     debugMode: false, // dim + outline cards instead of hiding them, and log why
   };
 
@@ -619,6 +621,20 @@
         fill: none; stroke: currentColor;
         stroke-width: 2; stroke-linecap: round; pointer-events: none;
       }
+      #ytfc-end-bar {
+        display: flex; align-items: center; justify-content: center; gap: 16px;
+        width: 100%; margin: 16px 0 48px; padding: 16px; box-sizing: border-box;
+        font: 400 1.4rem/2rem Roboto, Arial, sans-serif;
+        color: var(--yt-spec-text-secondary, #aaa);
+        border-top: 1px solid var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.1));
+      }
+      #ytfc-end-bar button {
+        font: 500 1.4rem/2rem Roboto, Arial, sans-serif; cursor: pointer;
+        padding: 6px 16px; border: none; border-radius: 18px;
+        color: var(--yt-spec-text-primary, #fff);
+        background: var(--yt-spec-badge-chip-background, rgba(255, 255, 255, 0.1));
+      }
+      #ytfc-end-bar button:hover { background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.2)); }
       .ytfc-btn.ytfc-busy { opacity: 0.25 !important; pointer-events: none; }
       .ytfc-btn.ytfc-fail { opacity: 1 !important; color: #e33 !important; }
       html.ytfc-menu-hidden ytd-popup-container tp-yt-iron-dropdown,
@@ -937,6 +953,121 @@
   });
 
   // ---------------------------------------------------------------------------
+  // Grid size
+  // ---------------------------------------------------------------------------
+
+  function applyGridStyle() {
+    let style = document.getElementById('ytfc-grid-style');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'ytfc-grid-style';
+      (document.head || document.documentElement).appendChild(style);
+    }
+    const n = Math.round(settings.cardsPerRow);
+    style.textContent =
+      n > 0
+        ? `
+      ytd-rich-grid-renderer {
+        --ytd-rich-grid-items-per-row: ${n} !important;
+        --ytd-rich-grid-posts-per-row: ${n} !important;
+      }
+      ytd-rich-grid-renderer > #contents > ytd-rich-item-renderer {
+        width: calc(100% / ${n} - var(--ytd-rich-grid-item-margin, 16px) - 0.01px) !important;
+        min-width: 0 !important;
+        max-width: none !important;
+      }`
+        : '';
+  }
+
+  // ---------------------------------------------------------------------------
+  // Feed loading
+  // ---------------------------------------------------------------------------
+  //
+  // YouTube loads more cards when its loading spinner at the bottom of the
+  // feed scrolls into view. If the spinner just sits there, it gets briefly
+  // hidden and shown again so YouTube notices it. When YouTube stops sending
+  // a spinner at all, its feed has ended: a bar says so and offers a reload.
+
+  const END_BAR_ID = 'ytfc-end-bar';
+  let spinnerState = { el: null, since: 0, nudges: 0 };
+  let noSpinnerChecks = 0;
+
+  function getHomeGrid() {
+    if (location.pathname !== '/') return null;
+    return (
+      document.querySelector('ytd-browse[page-subtype="home"]:not([hidden]) ytd-rich-grid-renderer') ||
+      document.querySelector('ytd-browse:not([hidden]) ytd-rich-grid-renderer')
+    );
+  }
+
+  function removeEndBar() {
+    document.getElementById(END_BAR_ID)?.remove();
+  }
+
+  function showEndBar(grid, contents) {
+    const items = contents.querySelectorAll(':scope > ytd-rich-item-renderer');
+    let hidden = 0;
+    for (const item of items) if (item.dataset.ytCleanerHidden) hidden++;
+    const text =
+      `End of YouTube's recommendations: ${items.length - hidden} shown, ` +
+      `${hidden} hidden by YT Feed Cleaner.`;
+
+    let bar = document.getElementById(END_BAR_ID);
+    if (bar && bar.parentElement === grid) {
+      bar.querySelector('span').textContent = text;
+      return;
+    }
+    bar?.remove();
+    bar = document.createElement('div');
+    bar.id = END_BAR_ID;
+    const label = document.createElement('span');
+    label.textContent = text;
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Load a fresh batch';
+    button.addEventListener('click', () => {
+      window.scrollTo(0, 0);
+      location.reload();
+    });
+    bar.append(label, button);
+    grid.appendChild(bar);
+  }
+
+  function checkFeed() {
+    if (!settings.keepFeedLoading || document.hidden) return;
+    const grid = getHomeGrid();
+    const contents = grid?.querySelector('#contents');
+    if (!grid || !contents) {
+      removeEndBar();
+      noSpinnerChecks = 0;
+      return;
+    }
+
+    const spinner = contents.querySelector(':scope > ytd-continuation-item-renderer');
+    if (spinner) {
+      noSpinnerChecks = 0;
+      removeEndBar();
+      const r = spinner.getBoundingClientRect();
+      const inView = r.top < window.innerHeight + 300 && r.bottom > -300;
+      if (!inView) {
+        spinnerState = { el: spinner, since: 0, nudges: 0 };
+      } else if (spinnerState.el !== spinner || !spinnerState.since) {
+        spinnerState = { el: spinner, since: Date.now(), nudges: spinnerState.el === spinner ? spinnerState.nudges : 0 };
+      } else if (Date.now() - spinnerState.since > 2000 && spinnerState.nudges < 5) {
+        spinnerState.nudges++;
+        spinnerState.since = Date.now();
+        spinner.style.setProperty('display', 'none', 'important');
+        requestAnimationFrame(() => requestAnimationFrame(() => spinner.style.removeProperty('display')));
+      }
+      return;
+    }
+
+    // No spinner for a few seconds in a row (not just mid-load): the feed has ended.
+    if (!contents.querySelector(':scope > ytd-rich-item-renderer')) return;
+    if (++noSpinnerChecks >= 3) showEndBar(grid, contents);
+  }
+
+  // ---------------------------------------------------------------------------
   // Menu
   // ---------------------------------------------------------------------------
 
@@ -945,6 +1076,8 @@
   function applySettings() {
     saveSettings();
     registerMenu();
+    applyGridStyle();
+    if (!settings.keepFeedLoading) removeEndBar();
     if (!settings.showActionButtons) removeAllActionButtons();
     unhideAll();
     scheduleFullScan();
@@ -990,6 +1123,10 @@
     add('Set watched threshold %…', () =>
       promptNumber('watchedThresholdPercent', 'Hide videos watched at least this %', 1, 100)
     );
+    add(`Cards per row: ${settings.cardsPerRow || 'YouTube default'}…`, () =>
+      promptNumber('cardsPerRow', 'Cards per row on the home and subscriptions grid, 0 for YouTube default', 0, 8)
+    );
+    add(`Keep feed loading: ${onOff(settings.keepFeedLoading)}`, () => toggle('keepFeedLoading'));
     add('Clear watched history', () => {
       if (!confirm('Forget all locally tracked watch progress?')) return;
       watchedCache = {};
@@ -1018,6 +1155,8 @@
   window.addEventListener('pagehide', flushWatched);
 
   injectStyles();
+  applyGridStyle();
+  setInterval(checkFeed, 1000);
   registerMenu();
   attachVideoListeners();
   scheduleFullScan();
