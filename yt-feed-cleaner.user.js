@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Feed Cleaner (Age, Watched, Auto-Dubbed)
 // @namespace    https://github.com/coblah/yt-feed-cleaner
-// @version      1.4.1
+// @version      1.5.0
 // @description  Hides old videos, videos watched above a percentage threshold, and auto-dubbed videos on YouTube (skips channel, history and playlist pages). Adds one-click "Not interested" and "Don't recommend channel" buttons to cards.
 // @homepageURL  https://github.com/f0xx0r/yt-feed-cleaner
 // @supportURL   https://github.com/f0xx0r/yt-feed-cleaner/issues
@@ -502,25 +502,49 @@
     const style = document.createElement('style');
     style.id = 'ytfc-styles';
     style.textContent = `
-      .${ACTIONS_CLASS} {
+      /* On the thumbnail: top-left, stacked, styled like YouTube's own overlay buttons */
+      .ytfc-thumb-host { position: relative; }
+      .${ACTIONS_CLASS}.ytfc-on-thumb {
+        position: absolute; top: 8px; left: 8px; z-index: 10;
+        display: flex; flex-direction: column; gap: 4px;
+        opacity: 0; pointer-events: none; transition: opacity 0.15s;
+      }
+      ${CARD_SELECTORS.split(',').map((s) => `${s}:hover .${ACTIONS_CLASS}.ytfc-on-thumb`).join(',\n      ')},
+      .${ACTIONS_CLASS}.ytfc-on-thumb:focus-within,
+      .${ACTIONS_CLASS}.ytfc-on-thumb:has(.ytfc-busy, .ytfc-fail) {
+        opacity: 1; pointer-events: auto;
+      }
+      .ytfc-on-thumb .ytfc-btn {
+        width: 32px; height: 32px; padding: 0; border: none; border-radius: 50%;
+        background: rgba(0, 0, 0, 0.6); color: #fff; cursor: pointer;
+        display: flex; align-items: center; justify-content: center;
+        transition: background 0.15s;
+      }
+      .ytfc-on-thumb .ytfc-btn:hover { background: rgba(0, 0, 0, 0.85); }
+      .ytfc-on-thumb .ytfc-btn svg { width: 20px; height: 20px; }
+
+      /* Fallback when a card has no thumbnail we recognise: end of the views/date row */
+      .${ACTIONS_CLASS}.ytfc-in-row {
         display: inline-flex; align-items: center; gap: 2px;
         flex-shrink: 0; vertical-align: middle;
         margin: -4px 0 -4px auto; padding-left: 8px;
       }
-      .ytfc-btn {
+      .ytfc-in-row .ytfc-btn {
         width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
         background: transparent; cursor: pointer;
         display: flex; align-items: center; justify-content: center;
         color: var(--yt-spec-text-secondary, #aaa); opacity: 0.45;
         transition: opacity 0.15s, background 0.15s;
       }
-      ${CARD_SELECTORS.split(',').map((s) => `${s}:hover .ytfc-btn`).join(',\n      ')} { opacity: 0.85; }
-      .ytfc-btn:hover {
+      ${CARD_SELECTORS.split(',').map((s) => `${s}:hover .ytfc-in-row .ytfc-btn`).join(',\n      ')} { opacity: 0.85; }
+      .ytfc-in-row .ytfc-btn:hover {
         opacity: 1 !important; color: var(--yt-spec-text-primary, #fff);
         background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.1));
       }
+      .ytfc-in-row .ytfc-btn svg { width: 16px; height: 16px; }
+
       .ytfc-btn svg {
-        width: 16px; height: 16px; fill: none; stroke: currentColor;
+        fill: none; stroke: currentColor;
         stroke-width: 2; stroke-linecap: round; pointer-events: none;
       }
       .ytfc-btn.ytfc-busy { opacity: 0.25 !important; pointer-events: none; }
@@ -659,16 +683,43 @@
     return last?.parentElement || null;
   }
 
+  const THUMBNAIL_SELECTORS = [
+    'yt-thumbnail-view-model',
+    '.yt-lockup-view-model__content-image',
+    '[class*="lockup-view-model"][class*="content-image"]',
+    '[class*="ThumbnailContainer"]',
+    'ytd-thumbnail',
+    '#thumbnail',
+  ];
+
+  function findThumbnail(card) {
+    for (const sel of THUMBNAIL_SELECTORS) {
+      const el = card.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  }
+
+  // Stops the thumbnail's link and YouTube's own handlers from reacting to the buttons.
+  function swallow(e) {
+    e.preventDefault();
+    e.stopPropagation();
+  }
+
   function ensureActionButtons(card) {
     if (!settings.showActionButtons) return;
     if (card.querySelector(`.${ACTIONS_CLASS}`)) return;
     if (!findMenuButton(card)) return; // nothing for the buttons to drive
 
-    const row = findBottomRow(card);
-    if (!row) return; // metadata not rendered yet; the observer will retry
+    const thumb = findThumbnail(card);
+    const row = thumb ? null : findBottomRow(card);
+    if (!thumb && !row) return; // not rendered yet; the observer will retry
 
     const wrap = document.createElement('span');
-    wrap.className = ACTIONS_CLASS;
+    wrap.className = `${ACTIONS_CLASS} ${thumb ? 'ytfc-on-thumb' : 'ytfc-in-row'}`;
+    for (const type of ['pointerdown', 'mousedown', 'mouseup', 'auxclick', 'dblclick']) {
+      wrap.addEventListener(type, (e) => e.stopPropagation());
+    }
     for (const action of ACTIONS) {
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -677,13 +728,18 @@
       btn.setAttribute('aria-label', action.label);
       btn.appendChild(makeIcon(action.icon));
       btn.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+        swallow(e);
         runCardAction(card, action, btn);
       });
       wrap.appendChild(btn);
     }
-    row.appendChild(wrap);
+
+    if (thumb) {
+      if (getComputedStyle(thumb).position === 'static') thumb.classList.add('ytfc-thumb-host');
+      thumb.appendChild(wrap);
+    } else {
+      row.appendChild(wrap);
+    }
   }
 
   function removeAllActionButtons() {
