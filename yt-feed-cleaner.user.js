@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Feed Cleaner (Age, Watched, Auto-Dubbed)
-// @namespace    https://github.com/f0xx0r/yt-feed-cleaner
-// @version      1.4.0
+// @namespace    https://github.com/coblah/yt-feed-cleaner
+// @version      1.4.1
 // @description  Hides old videos, videos watched above a percentage threshold, and auto-dubbed videos on YouTube (skips channel, history and playlist pages). Adds one-click "Not interested" and "Don't recommend channel" buttons to cards.
 // @homepageURL  https://github.com/f0xx0r/yt-feed-cleaner
 // @supportURL   https://github.com/f0xx0r/yt-feed-cleaner/issues
@@ -503,11 +503,12 @@
     style.id = 'ytfc-styles';
     style.textContent = `
       .${ACTIONS_CLASS} {
-        display: inline-flex; align-items: flex-start; gap: 2px;
-        flex-shrink: 0; margin-top: 2px;
+        display: inline-flex; align-items: center; gap: 2px;
+        flex-shrink: 0; vertical-align: middle;
+        margin: -4px 0 -4px auto; padding-left: 8px;
       }
       .ytfc-btn {
-        width: 30px; height: 30px; padding: 0; border: none; border-radius: 50%;
+        width: 24px; height: 24px; padding: 0; border: none; border-radius: 50%;
         background: transparent; cursor: pointer;
         display: flex; align-items: center; justify-content: center;
         color: var(--yt-spec-text-secondary, #aaa); opacity: 0.45;
@@ -519,7 +520,7 @@
         background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.1));
       }
       .ytfc-btn svg {
-        width: 18px; height: 18px; fill: none; stroke: currentColor;
+        width: 16px; height: 16px; fill: none; stroke: currentColor;
         stroke-width: 2; stroke-linecap: round; pointer-events: none;
       }
       .ytfc-btn.ytfc-busy { opacity: 0.25 !important; pointer-events: none; }
@@ -634,18 +635,39 @@
     }
   }
 
+  // The bottom metadata row (views • date), so the buttons never sit on top of
+  // the title or other extensions' buttons next to the ⋮ menu.
+  const METADATA_ROW_SELECTORS = [
+    '.yt-content-metadata-view-model__metadata-row',
+    '.yt-content-metadata-view-model-wiz__metadata-row',
+    '#metadata-line',
+  ].join(',');
+
+  function findBottomRow(card) {
+    const rows = [...card.querySelectorAll(METADATA_ROW_SELECTORS)].filter(
+      (r) => !r.closest(IGNORED_TEXT_SELECTORS)
+    );
+    if (rows.length) return rows[rows.length - 1];
+
+    // Fallback: whatever element holds the "... ago" text.
+    const walker = document.createTreeWalker(card, NodeFilter.SHOW_TEXT);
+    let last = null;
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const el = n.parentElement;
+      if (el && /\bago$/i.test(n.nodeValue.trim()) && !el.closest(IGNORED_TEXT_SELECTORS)) last = el;
+    }
+    return last?.parentElement || null;
+  }
+
   function ensureActionButtons(card) {
     if (!settings.showActionButtons) return;
     if (card.querySelector(`.${ACTIONS_CLASS}`)) return;
+    if (!findMenuButton(card)) return; // nothing for the buttons to drive
 
-    const menuButton = findMenuButton(card);
-    if (!menuButton) return;
-    const host =
-      menuButton.closest('.yt-lockup-metadata-view-model__menu-button, [class*="menu-button"], ytd-menu-renderer') ||
-      menuButton;
-    if (!host.parentElement || !card.contains(host)) return;
+    const row = findBottomRow(card);
+    if (!row) return; // metadata not rendered yet; the observer will retry
 
-    const wrap = document.createElement('div');
+    const wrap = document.createElement('span');
     wrap.className = ACTIONS_CLASS;
     for (const action of ACTIONS) {
       const btn = document.createElement('button');
@@ -661,7 +683,7 @@
       });
       wrap.appendChild(btn);
     }
-    host.parentElement.insertBefore(wrap, host);
+    row.appendChild(wrap);
   }
 
   function removeAllActionButtons() {
