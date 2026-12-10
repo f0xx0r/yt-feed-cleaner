@@ -1,12 +1,12 @@
 // ==UserScript==
 // @name         YouTube Feed Cleaner (Age, Watched, Auto-Dubbed)
-// @namespace    https://github.com/coblah/yt-feed-cleaner
-// @version      1.3.1
-// @description  Hides old videos, videos watched above a percentage threshold, and auto-dubbed videos on YouTube (skips channel, history and playlist pages)
-// @homepageURL  https://github.com/coblah/yt-feed-cleaner
-// @supportURL   https://github.com/coblah/yt-feed-cleaner/issues
-// @downloadURL  https://raw.githubusercontent.com/coblah/yt-feed-cleaner/main/yt-feed-cleaner.user.js
-// @updateURL    https://raw.githubusercontent.com/coblah/yt-feed-cleaner/main/yt-feed-cleaner.user.js
+// @namespace    https://github.com/f0xx0r/yt-feed-cleaner
+// @version      1.4.0
+// @description  Hides old videos, videos watched above a percentage threshold, and auto-dubbed videos on YouTube (skips channel, history and playlist pages). Adds one-click "Not interested" and "Don't recommend channel" buttons to cards.
+// @homepageURL  https://github.com/f0xx0r/yt-feed-cleaner
+// @supportURL   https://github.com/f0xx0r/yt-feed-cleaner/issues
+// @downloadURL  https://raw.githubusercontent.com/f0xx0r/yt-feed-cleaner/main/yt-feed-cleaner.user.js
+// @updateURL    https://raw.githubusercontent.com/f0xx0r/yt-feed-cleaner/main/yt-feed-cleaner.user.js
 // @match        *://www.youtube.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -30,6 +30,7 @@
     watchedThresholdPercent: 75,
     watchedMaxAgeDays: 60,
     hideDubbed: true,
+    showActionButtons: true, // "Not interested" / "Don't recommend channel" buttons on cards
     debugMode: false, // dim + outline cards instead of hiding them, and log why
   };
 
@@ -452,6 +453,225 @@
     for (const card of document.querySelectorAll('[data-yt-cleaner-hidden]')) unhideCard(card);
   }
 
+  // ---------------------------------------------------------------------------
+  // Action buttons ("Not interested" / "Don't recommend channel")
+  // ---------------------------------------------------------------------------
+  //
+  // YouTube has no public API for these, so each button opens the card's own
+  // ⋮ menu (kept invisible) and clicks the matching item. YouTube records the
+  // feedback exactly as if you had clicked it yourself, and shows its usual
+  // "Undo" notice in place of the card. Menu item text is matched in English.
+
+  const ACTIONS = [
+    {
+      key: 'notInterested',
+      label: 'Not interested',
+      itemText: /^not interested$/i,
+      icon: [['circle', { cx: 12, cy: 12, r: 9 }], ['line', { x1: 5.8, y1: 5.8, x2: 18.2, y2: 18.2 }]],
+    },
+    {
+      key: 'dontRecommendChannel',
+      label: "Don't recommend channel",
+      itemText: /^don['’]t recommend (?:this )?channel$/i,
+      icon: [['circle', { cx: 12, cy: 12, r: 9 }], ['line', { x1: 7, y1: 12, x2: 17, y2: 12 }]],
+    },
+  ];
+
+  const MENU_BUTTON_SELECTORS = [
+    '.yt-lockup-metadata-view-model__menu-button button',
+    '[class*="lockup-metadata-view-model"][class*="menu-button"] button',
+    'ytd-menu-renderer yt-icon-button#button button',
+    'ytd-menu-renderer #button button',
+    'ytd-menu-renderer yt-icon-button#button',
+    'button[aria-label="More actions"]',
+    'button[aria-label="Action menu"]',
+  ];
+
+  const MENU_ITEM_SELECTORS = [
+    'ytd-menu-service-item-renderer',
+    'ytd-menu-navigation-item-renderer',
+    'yt-list-item-view-model',
+    'tp-yt-paper-item',
+    '[role="menuitem"]',
+  ].join(',');
+
+  const ACTIONS_CLASS = 'ytfc-actions';
+
+  function injectStyles() {
+    if (document.getElementById('ytfc-styles')) return;
+    const style = document.createElement('style');
+    style.id = 'ytfc-styles';
+    style.textContent = `
+      .${ACTIONS_CLASS} {
+        display: inline-flex; align-items: flex-start; gap: 2px;
+        flex-shrink: 0; margin-top: 2px;
+      }
+      .ytfc-btn {
+        width: 30px; height: 30px; padding: 0; border: none; border-radius: 50%;
+        background: transparent; cursor: pointer;
+        display: flex; align-items: center; justify-content: center;
+        color: var(--yt-spec-text-secondary, #aaa); opacity: 0.45;
+        transition: opacity 0.15s, background 0.15s;
+      }
+      ${CARD_SELECTORS.split(',').map((s) => `${s}:hover .ytfc-btn`).join(',\n      ')} { opacity: 0.85; }
+      .ytfc-btn:hover {
+        opacity: 1 !important; color: var(--yt-spec-text-primary, #fff);
+        background: var(--yt-spec-10-percent-layer, rgba(255, 255, 255, 0.1));
+      }
+      .ytfc-btn svg {
+        width: 18px; height: 18px; fill: none; stroke: currentColor;
+        stroke-width: 2; stroke-linecap: round; pointer-events: none;
+      }
+      .ytfc-btn.ytfc-busy { opacity: 0.25 !important; pointer-events: none; }
+      .ytfc-btn.ytfc-fail { opacity: 1 !important; color: #e33 !important; }
+      html.ytfc-menu-hidden ytd-popup-container tp-yt-iron-dropdown,
+      html.ytfc-menu-hidden tp-yt-iron-dropdown,
+      html.ytfc-menu-hidden yt-sheet-view-model { opacity: 0 !important; }
+    `;
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  // Built with DOM calls, not innerHTML: YouTube blocks innerHTML strings (Trusted Types).
+  function makeIcon(shapes) {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('aria-hidden', 'true');
+    for (const [tag, attrs] of shapes) {
+      const el = document.createElementNS(NS, tag);
+      for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+      svg.appendChild(el);
+    }
+    return svg;
+  }
+
+  function findMenuButton(card) {
+    for (const sel of MENU_BUTTON_SELECTORS) {
+      for (const el of card.querySelectorAll(sel)) {
+        if (!el.closest(`.${ACTIONS_CLASS}`)) return el;
+      }
+    }
+    return null;
+  }
+
+  function isVisible(el) {
+    return el.getClientRects().length > 0;
+  }
+
+  // Returns the element holding the item's text; clicking it bubbles up to
+  // whichever ancestor YouTube attached its handler to.
+  function findOpenMenuItem(regex) {
+    for (const item of document.querySelectorAll(MENU_ITEM_SELECTORS)) {
+      if (!item.closest('ytd-popup-container, tp-yt-iron-dropdown, yt-sheet-view-model')) continue;
+      if (!isVisible(item)) continue;
+      const text = (item.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!regex.test(text)) continue;
+      const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if (regex.test(n.nodeValue.trim()) && n.parentElement) return n.parentElement;
+      }
+      return item;
+    }
+    return null;
+  }
+
+  function waitFor(fn, timeoutMs) {
+    return new Promise((resolve) => {
+      const start = Date.now();
+      const tick = () => {
+        const result = fn();
+        if (result || Date.now() - start >= timeoutMs) resolve(result || null);
+        else setTimeout(tick, 50);
+      };
+      tick();
+    });
+  }
+
+  function closeMenus() {
+    const esc = { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true };
+    (document.activeElement || document.body).dispatchEvent(new KeyboardEvent('keydown', esc));
+    document.dispatchEvent(new KeyboardEvent('keydown', esc));
+  }
+
+  let actionBusy = false;
+
+  async function runCardAction(card, action, button) {
+    if (actionBusy) return;
+    actionBusy = true;
+    button.classList.add('ytfc-busy');
+    button.classList.remove('ytfc-fail');
+    document.documentElement.classList.add('ytfc-menu-hidden');
+
+    let ok = false;
+    try {
+      const menuButton = findMenuButton(card);
+      if (menuButton) {
+        menuButton.click();
+        const item = await waitFor(() => findOpenMenuItem(action.itemText), 2500);
+        if (item) {
+          item.click();
+          ok = true;
+        } else {
+          closeMenus();
+        }
+      }
+    } catch (err) {
+      console.warn('[YT Feed Cleaner] action failed', err);
+      closeMenus();
+    } finally {
+      setTimeout(() => document.documentElement.classList.remove('ytfc-menu-hidden'), 300);
+      button.classList.remove('ytfc-busy');
+      actionBusy = false;
+    }
+
+    if (!ok) {
+      button.classList.add('ytfc-fail');
+      button.title = `${action.label}: option not found in this card's menu`;
+      setTimeout(() => {
+        button.classList.remove('ytfc-fail');
+        button.title = action.label;
+      }, 2500);
+    }
+  }
+
+  function ensureActionButtons(card) {
+    if (!settings.showActionButtons) return;
+    if (card.querySelector(`.${ACTIONS_CLASS}`)) return;
+
+    const menuButton = findMenuButton(card);
+    if (!menuButton) return;
+    const host =
+      menuButton.closest('.yt-lockup-metadata-view-model__menu-button, [class*="menu-button"], ytd-menu-renderer') ||
+      menuButton;
+    if (!host.parentElement || !card.contains(host)) return;
+
+    const wrap = document.createElement('div');
+    wrap.className = ACTIONS_CLASS;
+    for (const action of ACTIONS) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'ytfc-btn';
+      btn.title = action.label;
+      btn.setAttribute('aria-label', action.label);
+      btn.appendChild(makeIcon(action.icon));
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        runCardAction(card, action, btn);
+      });
+      wrap.appendChild(btn);
+    }
+    host.parentElement.insertBefore(wrap, host);
+  }
+
+  function removeAllActionButtons() {
+    for (const el of document.querySelectorAll(`.${ACTIONS_CLASS}`)) el.remove();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Card evaluation
+  // ---------------------------------------------------------------------------
+
   function evaluateCard(card) {
     if (!card.isConnected) return;
     if (isSkippedPage()) {
@@ -470,6 +690,7 @@
 
     const reason = getHideReason(card, videoId);
     if (reason) hideCard(card, reason, videoId);
+    else ensureActionButtons(card);
   }
 
   // ---------------------------------------------------------------------------
@@ -549,6 +770,7 @@
   function applySettings() {
     saveSettings();
     registerMenu();
+    if (!settings.showActionButtons) removeAllActionButtons();
     unhideAll();
     scheduleFullScan();
   }
@@ -581,6 +803,9 @@
     add(`Hide old videos: ${onOff(settings.hideOld)} (≥ ${settings.minAgeMonths} months)`, () => toggle('hideOld'));
     add(`Hide watched: ${onOff(settings.hideWatched)} (≥ ${settings.watchedThresholdPercent}%)`, () => toggle('hideWatched'));
     add(`Hide auto-dubbed: ${onOff(settings.hideDubbed)}`, () => toggle('hideDubbed'));
+    add(`Card buttons (not interested / channel): ${onOff(settings.showActionButtons)}`, () =>
+      toggle('showActionButtons')
+    );
     add(`Debug mode (dim instead of hide): ${onOff(settings.debugMode)}`, () => toggle('debugMode'));
     add('Set minimum age in months…', () =>
       promptNumber('minAgeMonths', 'Hide videos at least this many months old', 1, 600)
@@ -615,6 +840,7 @@
   });
   window.addEventListener('pagehide', flushWatched);
 
+  injectStyles();
   registerMenu();
   attachVideoListeners();
   scheduleFullScan();
